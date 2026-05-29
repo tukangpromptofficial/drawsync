@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no" />
+<title>DrawSync — collab canvas</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0c0f14; color: #e8ecf3; font-family: ui-sans-serif, system-ui, -apple-system, "SF Pro Text", sans-serif; overflow: hidden; }
+  header {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 5;
+    display: flex; gap: 12px; align-items: center; padding: 10px 14px;
+    background: linear-gradient(180deg, rgba(12,15,20,.92), rgba(12,15,20,.55));
+    backdrop-filter: blur(8px);
+  }
+  header h1 { font-size: 15px; font-weight: 700; margin: 0; letter-spacing: .3px; }
+  header h1 span { color: #ffaa33; }
+  .pill { font-size: 12px; padding: 4px 8px; border-radius: 999px; background: #1a2030; color: #b8c0cf; }
+  .pill b { color: #fff; }
+  .swatches { display: flex; gap: 6px; margin-left: auto; }
+  .swatch { width: 22px; height: 22px; border-radius: 50%; cursor: pointer; border: 2px solid transparent; transition: transform .1s; }
+  .swatch.active { border-color: #fff; transform: scale(1.15); }
+  .size {
+    display: flex; align-items: center; gap: 6px; font-size: 12px; color: #b8c0cf;
+  }
+  .size input { width: 90px; }
+  button {
+    background: #20283a; color: #e8ecf3; border: 1px solid #2c3650; border-radius: 8px;
+    padding: 6px 12px; font-size: 12px; cursor: pointer;
+  }
+  button:hover { background: #2a3450; }
+  canvas { position: absolute; inset: 0; touch-action: none; cursor: crosshair; }
+  footer {
+    position: fixed; bottom: 8px; left: 0; right: 0; text-align: center;
+    font-size: 11px; color: #6b7385; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Draw<span>Sync</span></h1>
+  <div class="pill">peers: <b id="peers">1</b></div>
+  <div class="pill" id="me">you: —</div>
+  <div class="swatches" id="swatches"></div>
+  <div class="size"><span>size</span><input id="size" type="range" min="1" max="30" value="4" /></div>
+  <button id="clear">Clear</button>
+</header>
+<canvas id="board"></canvas>
+<footer>OPENCLAW • DrawSync — strokes broadcast over WebSocket in real time</footer>
+<script>
+(() => {
+  const canvas = document.getElementById('board');
+  const ctx = canvas.getContext('2d');
+  const peersEl = document.getElementById('peers');
+  const meEl = document.getElementById('me');
+  const sizeEl = document.getElementById('size');
+  const clearBtn = document.getElementById('clear');
+  const swatchesEl = document.getElementById('swatches');
+
+  const palette = ['#ff5577', '#ffaa33', '#ffdd44', '#55cc66', '#33aaff', '#9966ff', '#ff77dd', '#ffffff'];
+  let myColor = palette[0];
+  let myId = null;
+
+  function buildSwatches() {
+    swatchesEl.innerHTML = '';
+    palette.forEach((c, i) => {
+      const el = document.createElement('div');
+      el.className = 'swatch' + (c === myColor ? ' active' : '');
+      el.style.background = c;
+      el.title = c;
+      el.addEventListener('click', () => {
+        myColor = c;
+        [...swatchesEl.children].forEach((s, j) => s.classList.toggle('active', palette[j] === myColor));
+      });
+      swatchesEl.appendChild(el);
+    });
+  }
+  buildSwatches();
+
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = innerWidth * dpr;
+    canvas.height = innerHeight * dpr;
+    canvas.style.width = innerWidth + 'px';
+    canvas.style.height = innerHeight + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    redraw();
+  }
+  addEventListener('resize', resize);
+
+  const allStrokes = [];
+  function drawStroke(s) {
+    if (!s.points || s.points.length === 0) return;
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = s.size;
+    ctx.beginPath();
+    ctx.moveTo(s.points[0].x, s.points[0].y);
+    for (let i = 1; i < s.points.length; i++) ctx.lineTo(s.points[i].x, s.points[i].y);
+    ctx.stroke();
+  }
+  function redraw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    for (const s of allStrokes) drawStroke(s);
+  }
+
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(proto + '://' + location.host);
+
+  ws.addEventListener('open', () => { meEl.textContent = 'connecting…'; });
+  ws.addEventListener('message', (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'welcome') {
+      myId = m.id;
+      myColor = m.color;
+      meEl.textContent = 'you: #' + myId;
+      meEl.style.color = m.color;
+      buildSwatches();
+      peersEl.textContent = m.clients;
+    } else if (m.type === 'peers') {
+      peersEl.textContent = m.count;
+    } else if (m.type === 'replay') {
+      m.strokes.forEach((s) => allStrokes.push(s));
+      redraw();
+    } else if (m.type === 'stroke') {
+      allStrokes.push(m);
+      drawStroke(m);
+    } else if (m.type === 'clear') {
+      allStrokes.length = 0;
+      redraw();
+    }
+  });
+  ws.addEventListener('close', () => { meEl.textContent = 'disconnected'; });
+
+  let drawing = false;
+  let current = null;
+  let lastSend = 0;
+  const SEND_MS = 50;
+
+  function pointFrom(ev) {
+    const t = ev.touches ? ev.touches[0] : ev;
+    return { x: t.clientX, y: t.clientY };
+  }
+
+  function start(ev) {
+    ev.preventDefault();
+    drawing = true;
+    const p = pointFrom(ev);
+    current = { type: 'stroke', color: myColor, size: Number(sizeEl.value) || 4, points: [p], id: myId };
+    allStrokes.push(current);
+  }
+  function move(ev) {
+    if (!drawing || !current) return;
+    ev.preventDefault();
+    const p = pointFrom(ev);
+    const last = current.points[current.points.length - 1];
+    if (Math.hypot(p.x - last.x, p.y - last.y) < 1.2) return;
+    current.points.push(p);
+    ctx.strokeStyle = current.color;
+    ctx.lineWidth = current.size;
+    ctx.beginPath();
+    ctx.moveTo(last.x, last.y);
+    ctx.lineTo(p.x, p.y);
+    ctx.stroke();
+
+    const now = Date.now();
+    if (now - lastSend > SEND_MS) {
+      lastSend = now;
+      if (ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'stroke', color: current.color, size: current.size, points: current.points }));
+      }
+    }
+  }
+  function end() {
+    if (!drawing) return;
+    drawing = false;
+    if (current && ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: 'stroke', color: current.color, size: current.size, points: current.points }));
+    }
+    current = null;
+  }
+
+  canvas.addEventListener('mousedown', start);
+  canvas.addEventListener('mousemove', move);
+  addEventListener('mouseup', end);
+  canvas.addEventListener('touchstart', start, { passive: false });
+  canvas.addEventListener('touchmove', move, { passive: false });
+  canvas.addEventListener('touchend', end);
+
+  clearBtn.addEventListener('click', () => {
+    if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'clear' }));
+    allStrokes.length = 0;
+    redraw();
+  });
+
+  resize();
+})();
+</script>
+</body>
+</html>
